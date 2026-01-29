@@ -4,7 +4,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 from app.core.config import get_settings
 from app.core.deps import get_settings as deps_get_settings
-from app.db.session import init_db, close_db
+from app.db.session import init_db, close_db, get_db
 from app.db.init_db import init_db_data
 from app.api.v1 import auth, todos, users
 
@@ -20,8 +20,11 @@ async def lifespan(app: FastAPI):
     # 初始化数据库（仅开发环境）
     if settings.is_development:
         await init_db()
-        async with next(app.dependency_overrides[get_db])() as db:
-            await init_db_data(db)
+        # 仅在有覆盖时尝试初始化数据
+        if get_db in app.dependency_overrides:
+            async for db in app.dependency_overrides[get_db]():
+                await init_db_data(db)
+                break
 
     print("✅ Application started successfully")
     yield

@@ -4,7 +4,7 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
 from sqlalchemy.orm import DeclarativeMeta
-from app.core.deps import CommonQueryParams
+from app.schemas.common import CommonQueryParams
 
 ModelType = TypeVar("ModelType", bound=Any)
 CreateSchemaType = TypeVar("CreateSchemaType", bound=BaseModel)
@@ -102,7 +102,7 @@ class CRUDBase(Generic[ModelType, CreateSchemaType, UpdateSchemaType]):
         self,
         db: AsyncSession,
         *,
-        obj_in: CreateSchemaType,
+        obj_in: CreateSchemaType | dict,
         user_id: Optional[int] = None
     ) -> ModelType:
         """
@@ -110,13 +110,16 @@ class CRUDBase(Generic[ModelType, CreateSchemaType, UpdateSchemaType]):
 
         Args:
             db: 数据库会话
-            obj_in: 创建 Schema
+            obj_in: 创建 Schema 或字典
             user_id: 用户 ID
 
         Returns:
             ModelType: 创建的对象
         """
-        obj_in_data = obj_in.model_dump()
+        if isinstance(obj_in, dict):
+            obj_in_data = obj_in
+        else:
+            obj_in_data = obj_in.model_dump()
 
         # 如果模型有 owner_id 字段，自动设置
         if user_id is not None and hasattr(self.model, 'owner_id'):

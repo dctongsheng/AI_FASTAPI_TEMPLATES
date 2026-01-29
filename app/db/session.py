@@ -11,8 +11,12 @@ engine = create_async_engine(
     settings.DATABASE_URL,
     echo=settings.DEBUG,
     pool_pre_ping=True,
-    pool_size=10 if settings.is_production else 5,
-    max_overflow=20 if settings.is_production else 10,
+    # SQLite 不支持 pool_size 和 max_overflow
+    **(
+        {"pool_size": 10 if settings.is_production else 5, "max_overflow": 20 if settings.is_production else 10}
+        if "sqlite" not in settings.DATABASE_URL
+        else {}
+    ),
 )
 
 # 创建会话工厂

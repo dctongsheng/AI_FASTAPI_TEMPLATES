@@ -1,0 +1,221 @@
+From 6efc5fc1ec0333d17b80c96b51937b97ab7120a2 Mon Sep 17 00:00:00 2001
+From: Manus AI <manus@manus.im>
+Date: Wed, 28 Jan 2026 21:44:21 -0500
+Subject: [PATCH] fix: resolve circular imports, SQLite compatibility, and
+ missing user registration route
+
+---
+ app/api/v1/users.py   | 23 ++++++++++++++++++++++-
+ app/core/deps.py      | 29 +----------------------------
+ app/crud/base.py      | 11 +++++++----
+ app/db/session.py     |  8 ++++++--
+ app/main.py           |  9 ++++++---
+ app/schemas/common.py | 31 +++++++++++++++++++++++++++++++
+ 6 files changed, 73 insertions(+), 38 deletions(-)
+ create mode 100644 app/schemas/common.py
+
+diff --git a/app/api/v1/users.py b/app/api/v1/users.py
+index db34802..32081a8 100644
+--- a/app/api/v1/users.py
++++ b/app/api/v1/users.py
+@@ -3,11 +3,32 @@ from fastapi import APIRouter, Depends, HTTPException, status
+ from sqlalchemy.ext.asyncio import AsyncSession
+ from app.core.deps import get_db, get_current_user, get_current_superuser
+ from app.models.user import User
+-from app.schemas.user import User as UserSchema, UserUpdate
++from app.schemas.user import User as UserSchema, UserUpdate, UserCreate
+ 
+ router = APIRouter(prefix="/users", tags=["Users"])
+ 
+ 
++@router.post("/", response_model=UserSchema, status_code=status.HTTP_201_CREATED)
++async def create_user(
++    user_in: UserCreate,
++    db: AsyncSession = Depends(get_db)
++):
++    """
++    注册新用户
++    """
++    from app.crud.user import crud_user
++    
++    # 检查邮箱是否已存在
++    user = await crud_user.get_by_email(db, email=user_in.email)
++    if user:
++        raise HTTPException(
++            status_code=status.HTTP_400_BAD_REQUEST,
++            detail="该邮箱已被注册"
++        )
++    
++    return await crud_user.create(db, obj_in=user_in)
++
++
+ @router.get("/me", response_model=UserSchema)
+ async def get_current_user_info(
+     current_user: User = Depends(get_current_user)
+diff --git a/app/core/deps.py b/app/core/deps.py
+index b2d0550..c35fc9a 100644
+--- a/app/core/deps.py
++++ b/app/core/deps.py
+@@ -122,34 +122,7 @@ async def get_current_superuser(
+     return current_user
+ 
+ 
+-class CommonQueryParams:
+-    """
+-    通用查询参数
+-    """
+-    def __init__(
+-        self,
+-        page: int = 1,
+-        page_size: int = 20,
+-        search: Optional[str] = None,
+-        sort_by: Optional[str] = None,
+-        sort_order: Optional[str] = "asc"
+-    ):
+-        settings_obj = get_settings()
+-
+-        # 限制 page_size 范围
+-        if page_size < 1:
+-            page_size = 1
+-        if page_size > settings_obj.MAX_PAGE_SIZE:
+-            page_size = settings_obj.MAX_PAGE_SIZE
+-
+-        # 计算偏移量
+-        self.skip = (page - 1) * page_size
+-        self.limit = page_size
+-        self.page = page
+-        self.page_size = page_size
+-        self.search = search
+-        self.sort_by = sort_by
+-        self.sort_order = sort_order if sort_order in ["asc", "desc"] else "asc"
++from app.schemas.common import CommonQueryParams
+ 
+ 
+ def get_common_params(
+diff --git a/app/crud/base.py b/app/crud/base.py
+index 2195343..8dd30bc 100644
+--- a/app/crud/base.py
++++ b/app/crud/base.py
+@@ -4,7 +4,7 @@ from pydantic import BaseModel
+ from sqlalchemy.ext.asyncio import AsyncSession
+ from sqlalchemy import select, func
+ from sqlalchemy.orm import DeclarativeMeta
+-from app.core.deps import CommonQueryParams
++from app.schemas.common import CommonQueryParams
+ 
+ ModelType = TypeVar("ModelType", bound=Any)
+ CreateSchemaType = TypeVar("CreateSchemaType", bound=BaseModel)
+@@ -102,7 +102,7 @@ class CRUDBase(Generic[ModelType, CreateSchemaType, UpdateSchemaType]):
+         self,
+         db: AsyncSession,
+         *,
+-        obj_in: CreateSchemaType,
++        obj_in: CreateSchemaType | dict,
+         user_id: Optional[int] = None
+     ) -> ModelType:
+         """
+@@ -110,13 +110,16 @@ class CRUDBase(Generic[ModelType, CreateSchemaType, UpdateSchemaType]):
+ 
+         Args:
+             db: 数据库会话
+-            obj_in: 创建 Schema
++            obj_in: 创建 Schema 或字典
+             user_id: 用户 ID
+ 
+         Returns:
+             ModelType: 创建的对象
+         """
+-        obj_in_data = obj_in.model_dump()
++        if isinstance(obj_in, dict):
++            obj_in_data = obj_in
++        else:
++            obj_in_data = obj_in.model_dump()
+ 
+         # 如果模型有 owner_id 字段，自动设置
+         if user_id is not None and hasattr(self.model, 'owner_id'):
+diff --git a/app/db/session.py b/app/db/session.py
+index 1de94cb..f93e703 100644
+--- a/app/db/session.py
++++ b/app/db/session.py
+@@ -11,8 +11,12 @@ engine = create_async_engine(
+     settings.DATABASE_URL,
+     echo=settings.DEBUG,
+     pool_pre_ping=True,
+-    pool_size=10 if settings.is_production else 5,
+-    max_overflow=20 if settings.is_production else 10,
++    # SQLite 不支持 pool_size 和 max_overflow
++    **(
++        {"pool_size": 10 if settings.is_production else 5, "max_overflow": 20 if settings.is_production else 10}
++        if "sqlite" not in settings.DATABASE_URL
++        else {}
++    ),
+ )
+ 
+ # 创建会话工厂
+diff --git a/app/main.py b/app/main.py
+index c51cfc5..f02b840 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -4,7 +4,7 @@ from fastapi.middleware.cors import CORSMiddleware
+ from contextlib import asynccontextmanager
+ from app.core.config import get_settings
+ from app.core.deps import get_settings as deps_get_settings
+-from app.db.session import init_db, close_db
++from app.db.session import init_db, close_db, get_db
+ from app.db.init_db import init_db_data
+ from app.api.v1 import auth, todos, users
+ 
+@@ -20,8 +20,11 @@ async def lifespan(app: FastAPI):
+     # 初始化数据库（仅开发环境）
+     if settings.is_development:
+         await init_db()
+-        async with next(app.dependency_overrides[get_db])() as db:
+-            await init_db_data(db)
++        # 仅在有覆盖时尝试初始化数据
++        if get_db in app.dependency_overrides:
++            async for db in app.dependency_overrides[get_db]():
++                await init_db_data(db)
++                break
+ 
+     print("✅ Application started successfully")
+     yield
+diff --git a/app/schemas/common.py b/app/schemas/common.py
+new file mode 100644
+index 0000000..ed3ddde
+--- /dev/null
++++ b/app/schemas/common.py
+@@ -0,0 +1,31 @@
++from typing import Optional
++from app.core.config import get_settings
++
++class CommonQueryParams:
++    """
++    通用查询参数
++    """
++    def __init__(
++        self,
++        page: int = 1,
++        page_size: int = 20,
++        search: Optional[str] = None,
++        sort_by: Optional[str] = None,
++        sort_order: Optional[str] = "asc"
++    ):
++        settings_obj = get_settings()
++
++        # 限制 page_size 范围
++        if page_size < 1:
++            page_size = 1
++        if page_size > settings_obj.MAX_PAGE_SIZE:
++            page_size = settings_obj.MAX_PAGE_SIZE
++
++        # 计算偏移量
++        self.skip = (page - 1) * page_size
++        self.limit = page_size
++        self.page = page
++        self.page_size = page_size
++        self.search = search
++        self.sort_by = sort_by
++        self.sort_order = sort_order if sort_order in ["asc", "desc"] else "asc"
+-- 
+2.34.1
+
